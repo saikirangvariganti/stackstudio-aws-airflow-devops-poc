@@ -1,0 +1,137 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Lambda functions for MWAA DAG triggering via S3 events
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: ukbank-data-airflow
+  MWAAEnvironmentName:
+    Type: String
+    Default: ukbank-data-airflow
+  DataBucketName:
+    Type: String
+    Default: ukbank-data-landing-zone
+
+Resources:
+  # S3 Data Landing Zone Bucket
+  DataLandingBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref DataBucketName
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: "s3:ObjectCreated:*"
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: "incoming/"
+            Function: !GetAtt DagTriggerFunction.Arn
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # Lambda Execution Role
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${EnvironmentName}-lambda-execution-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: LambdaMWAAPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - airflow:CreateCliToken
+                Resource: !Sub "arn:aws:airflow:*:*:environment/${MWAAEnvironmentName}"
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub "arn:aws:s3:::${DataBucketName}"
+                  - !Sub "arn:aws:s3:::${DataBucketName}/*"
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: "arn:aws:logs:*:*:*"
+
+  # Lambda Function — DAG Trigger
+  DagTriggerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${EnvironmentName}-dag-trigger"
+      Runtime: python3.11
+      Handler: dag_trigger.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 30
+      MemorySize: 256
+      Environment:
+        Variables:
+          MWAA_ENV_NAME: !Ref MWAAEnvironmentName
+          DAG_ID: data_ingestion_dag
+      Code:
+        ZipFile: |
+          import os, json, boto3, requests
+
+          def lambda_handler(event, context):
+              mwaa_env = os.environ["MWAA_ENV_NAME"]
+              dag_id    = os.environ["DAG_ID"]
+              client    = boto3.client("mwaa")
+              token     = client.create_cli_token(Name=mwaa_env)
+              hostname  = token["WebServerHostname"]
+              cli_token = token["CliToken"]
+              for record in event.get("Records", []):
+                  bucket = record["s3"]["bucket"]["name"]
+                  key    = record["s3"]["object"]["key"]
+                  conf   = json.dumps({"bucket": bucket, "key": key})
+                  url    = f"https://{hostname}/aws_mwaa/cli"
+                  resp   = requests.post(
+                      url,
+                      headers={"Authorization": f"Bearer {cli_token}", "Content-Type": "text/plain"},
+                      data=f"dags trigger {dag_id} --conf '{conf}'"
+                  )
+                  print(f"Triggered DAG {dag_id} for s3://{bucket}/{key} — status {resp.status_code}")
+              return {"statusCode": 200}
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  # S3 Permission for Lambda
+  S3InvokeLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt DagTriggerFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceArn: !Sub "arn:aws:s3:::${DataBucketName}"
+
+Outputs:
+  DagTriggerFunctionArn:
+    Value: !GetAtt DagTriggerFunction.Arn
+    Export:
+      Name: !Sub "${EnvironmentName}-dag-trigger-arn"
+  DataLandingBucketName:
+    Value: !Ref DataLandingBucket
+    Export:
+      Name: !Sub "${EnvironmentName}-data-bucket"

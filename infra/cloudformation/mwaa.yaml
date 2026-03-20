@@ -1,0 +1,158 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: MWAA Apache Airflow Environment for UK Bank Data Estate
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: ukbank-data-airflow
+  AirflowVersion:
+    Type: String
+    Default: "2.7.2"
+  EnvironmentClass:
+    Type: String
+    Default: mw1.small
+    AllowedValues: [mw1.small, mw1.medium, mw1.large]
+  DagsBucketName:
+    Type: String
+    Default: ukbank-mwaa-dags-bucket
+  MaxWorkers:
+    Type: Number
+    Default: 5
+  MinWorkers:
+    Type: Number
+    Default: 1
+
+Resources:
+  # S3 Bucket for DAGs
+  DagsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref DagsBucketName
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: Owner
+          Value: data-platform-team
+
+  DagsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref DagsBucket
+      PolicyDocument:
+        Statement:
+          - Sid: DenyNonTLS
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !Sub "arn:aws:s3:::${DagsBucketName}"
+              - !Sub "arn:aws:s3:::${DagsBucketName}/*"
+            Condition:
+              Bool:
+                "aws:SecureTransport": false
+
+  # IAM Role for MWAA
+  MWAAExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${EnvironmentName}-mwaa-execution-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - airflow.amazonaws.com
+                - airflow-env.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/CloudWatchLogsFullAccess
+      Policies:
+        - PolicyName: MWAAExecutionPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:ListBucket
+                Resource:
+                  - !Sub "arn:aws:s3:::${DagsBucketName}"
+                  - !Sub "arn:aws:s3:::${DagsBucketName}/*"
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:GetLogEvents
+                Resource: "arn:aws:logs:*:*:log-group:airflow-*"
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource: "*"
+
+  # MWAA Environment
+  MWAAEnvironment:
+    Type: AWS::MWAA::Environment
+    Properties:
+      Name: !Ref EnvironmentName
+      AirflowVersion: !Ref AirflowVersion
+      EnvironmentClass: !Ref EnvironmentClass
+      ExecutionRoleArn: !GetAtt MWAAExecutionRole.Arn
+      SourceBucketArn: !Sub "arn:aws:s3:::${DagsBucketName}"
+      DagS3Path: dags/
+      RequirementsS3Path: requirements.txt
+      MaxWorkers: !Ref MaxWorkers
+      MinWorkers: !Ref MinWorkers
+      LoggingConfiguration:
+        DagProcessingLogs:
+          Enabled: true
+          LogLevel: INFO
+        SchedulerLogs:
+          Enabled: true
+          LogLevel: WARNING
+        TaskLogs:
+          Enabled: true
+          LogLevel: INFO
+        WebserverLogs:
+          Enabled: true
+          LogLevel: WARNING
+        WorkerLogs:
+          Enabled: true
+          LogLevel: WARNING
+      AirflowConfigurationOptions:
+        "core.max_active_runs_per_dag": "5"
+        "core.dag_concurrency": "16"
+        "scheduler.dag_dir_list_interval": "30"
+      Tags:
+        Environment: !Ref EnvironmentName
+        Team: data-platform
+
+Outputs:
+  MWAAWebserverUrl:
+    Description: MWAA Airflow Webserver URL
+    Value: !GetAtt MWAAEnvironment.WebserverUrl
+    Export:
+      Name: !Sub "${EnvironmentName}-webserver-url"
+  DagsBucketArn:
+    Description: S3 Bucket ARN for DAGs
+    Value: !GetAtt DagsBucket.Arn
+    Export:
+      Name: !Sub "${EnvironmentName}-dags-bucket-arn"
+  MWAAExecutionRoleArn:
+    Description: MWAA Execution Role ARN
+    Value: !GetAtt MWAAExecutionRole.Arn
+    Export:
+      Name: !Sub "${EnvironmentName}-execution-role-arn"

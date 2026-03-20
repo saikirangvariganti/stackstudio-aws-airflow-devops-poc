@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+coverage.xml
+htmlcov/
+*.tfstate
+*.tfstate.backup
+.terraform/
+.terraform.lock.hcl
+*.env
+.env
+*.pem
+*.key
+logs/
+airflow_home/

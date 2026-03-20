@@ -1,0 +1,108 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: CloudWatch SLO alarms and dashboards for MWAA data pipelines
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: ukbank-data-airflow
+  AlertEmail:
+    Type: String
+    Default: data-platform-oncall@bank.internal
+
+Resources:
+  # SNS Topic for Alerts
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${EnvironmentName}-pipeline-alerts"
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlertEmail
+
+  # DAG Failure Rate Alarm (SLO: <2% failure rate)
+  DagFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${EnvironmentName}-dag-failure-rate"
+      AlarmDescription: "SLO breach: DAG failure rate exceeds 2% over 1 hour"
+      MetricName: RunFailedCount
+      Namespace: AmazonMWAA
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: Function
+          Value: !Ref EnvironmentName
+      AlarmActions:
+        - !Ref AlertTopic
+      OKActions:
+        - !Ref AlertTopic
+      TreatMissingData: notBreaching
+
+  # Lambda Trigger Error Alarm
+  LambdaTriggerErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${EnvironmentName}-lambda-trigger-errors"
+      AlarmDescription: "Lambda DAG trigger error rate exceeds threshold"
+      MetricName: Errors
+      Namespace: AWS/Lambda
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 3
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: FunctionName
+          Value: !Sub "${EnvironmentName}-dag-trigger"
+      AlarmActions:
+        - !Ref AlertTopic
+
+  # SLO Dashboard
+  PipelineDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub "${EnvironmentName}-slo-dashboard"
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric",
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "title": "DAG Run Success Rate (SLO: >98%)",
+                "metrics": [
+                  ["AmazonMWAA", "RunSuccessCount", "Function", "${EnvironmentName}"],
+                  ["AmazonMWAA", "RunFailedCount", "Function", "${EnvironmentName}"]
+                ],
+                "period": 3600,
+                "stat": "Sum",
+                "view": "timeSeries"
+              }
+            },
+            {
+              "type": "metric",
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "title": "Lambda Trigger Invocations",
+                "metrics": [
+                  ["AWS/Lambda", "Invocations", "FunctionName", "${EnvironmentName}-dag-trigger"],
+                  ["AWS/Lambda", "Errors", "FunctionName", "${EnvironmentName}-dag-trigger"]
+                ],
+                "period": 300,
+                "stat": "Sum",
+                "view": "timeSeries"
+              }
+            }
+          ]
+        }
+
+Outputs:
+  AlertTopicArn:
+    Value: !Ref AlertTopic
+  DashboardUrl:
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home#dashboards:name=${EnvironmentName}-slo-dashboard"
